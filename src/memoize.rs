@@ -52,7 +52,7 @@ where
     };
 
     // Check if there is a cached output.
-    if let Some(entry) = cache.0.read().lookup(key, &input) {
+    if let Some(entry) = cache.0.shard(key).read().lookup(key, &input) {
         // Replay mutations.
         for call in &entry.mutable {
             input.call_mut(call);
@@ -71,7 +71,7 @@ where
     let output = func(input);
 
     // Insert the result into the cache.
-    match cache.0.write().insert(key, constraint, output.clone()) {
+    match cache.0.shard(key).write().insert(key, constraint, output.clone()) {
         Ok(()) => {}
         Err(InsertError::AlreadyExists) => {
             // A concurrent call with the same arguments may have inserted
@@ -111,7 +111,28 @@ pub fn register_evictor(evict: fn(usize)) {
 }
 
 /// A cache for a single memoized function.
-pub struct Cache<C, Out>(LazyLock<RwLock<CacheData<C, Out>>>);
+pub struct Cache<C, Out>(LazyLock<Shards<C, Out>>);
+
+/// The number of independently locked parts of a cache.
+const SHARDS: usize = 32;
+
+/// The parts of a cache. A key always maps to the same part, so that threads
+/// that memoize the same function with different keys rarely wait for each
+/// other.
+pub struct Shards<C, Out>([RwLock<CacheData<C, Out>>; SHARDS]);
+
+impl<C, Out> Shards<C, Out> {
+    /// The part that holds the entries for the given key hash.
+    fn shard(&self, key: u128) -> &RwLock<CacheData<C, Out>> {
+        &self.0[(key >> 64) as usize % SHARDS]
+    }
+}
+
+impl<C, Out> Default for Shards<C, Out> {
+    fn default() -> Self {
+        Self(std::array::from_fn(|_| RwLock::new(CacheData::default())))
+    }
+}
 
 impl<C: 'static, Out: 'static> Cache<C, Out> {
     /// Create an empty cache.
@@ -119,13 +140,15 @@ impl<C: 'static, Out: 'static> Cache<C, Out> {
     /// It must take an initialization function because the `evict` fn
     /// pointer cannot be passed as an argument otherwise the function
     /// passed to `Lazy::new` is a closure and not a function pointer.
-    pub const fn new(init: fn() -> RwLock<CacheData<C, Out>>) -> Self {
+    pub const fn new(init: fn() -> Shards<C, Out>) -> Self {
         Self(LazyLock::new(init))
     }
 
     /// Evict all entries whose age is larger than or equal to `max_age`.
     pub fn evict(&self, max_age: usize) {
-        self.0.write().evict(max_age);
+        for shard in &self.0.0 {
+            shard.write().evict(max_age);
+        }
     }
 }
 
